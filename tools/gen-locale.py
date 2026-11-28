@@ -24,6 +24,7 @@ MAPPING = {
     'limiter':      None,
     'playNext':     'controls.playNext',
     'stopAll':      'controls.stopAll',
+    'stopCurrent':  'controls.stopCurrentCue',
     'upNext':       'status.upNext',
     'playing':      'status.playing',
     'preview':      'status.previewing',

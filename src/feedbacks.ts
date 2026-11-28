@@ -1,9 +1,9 @@
 import { combineRgb } from '@companion-module/base'
 import type ModuleInstance from './main.js'
-import { busOption } from './actions.js'
+import { busOption, cartPageOption, cartSlotOption } from './actions.js'
 import { parseIndexPath } from './liveplay.js'
 import { PROGRESS_MAX } from './state.js'
-import { itemGauge, type ItemGauge } from './variables.js'
+import { cartGauge, itemGauge } from './variables.js'
 
 export type FeedbacksSchema = {
 	connected: { type: 'boolean'; options: Record<string, never> }
@@ -11,7 +11,7 @@ export type FeedbacksSchema = {
 	item_playing: { type: 'boolean'; options: { uuid: string } }
 	item_paused: { type: 'boolean'; options: { uuid: string } }
 	anything_playing: { type: 'boolean'; options: Record<string, never> }
-	cart_active: { type: 'boolean'; options: { slot: number } }
+	cart_active: { type: 'boolean'; options: CartOptions }
 	limiter_enabled: { type: 'boolean'; options: Record<string, never> }
 	limiter_engaged: { type: 'boolean'; options: Record<string, never> }
 	preview_active: { type: 'boolean'; options: Record<string, never> }
@@ -26,10 +26,10 @@ export type FeedbacksSchema = {
 	cue_text_rgb: { type: 'value'; options: { cue: string } }
 	cue_name: { type: 'value'; options: { cue: string } }
 	cue_state: { type: 'value'; options: { cue: string } }
-	cart_progress: { type: 'value'; options: { slot: number } }
-	cart_color_rgb: { type: 'value'; options: { slot: number } }
-	cart_text_rgb: { type: 'value'; options: { slot: number } }
-	cart_name: { type: 'value'; options: { slot: number } }
+	cart_progress: { type: 'value'; options: CartOptions }
+	cart_color_rgb: { type: 'value'; options: CartOptions }
+	cart_text_rgb: { type: 'value'; options: CartOptions }
+	cart_name: { type: 'value'; options: CartOptions }
 }
 
 /** The value feedbacks behind every Trigger Cue gauge; main.ts re-checks them as playback moves. */
@@ -57,21 +57,16 @@ function resolveCue(self: ModuleInstance, raw: string): string {
 	return index ? self.state.uuidAtIndex(index) : text
 }
 
-/** The "which cart slot" option shared by the cart feedbacks. */
-const cartSlotOption = {
-	id: 'slot' as const,
-	type: 'number' as const,
-	label: 'Slot (1-64)',
-	tooltip: 'Cart slot as shown in the LivePlay UI (1-based).',
-	default: 1,
-	min: 1,
-	max: 64,
-}
+/** Options of the cart feedbacks. `page` is new in 1.2.0, so feedbacks saved before then lack it. */
+type CartOptions = { page?: string; slot: number }
 
-/** Gauge inputs for the item loaded into a 1-based cart slot (an empty slot draws as no item). */
-function cartGauge(self: ModuleInstance, slot: number): ItemGauge {
-	const bound = self.state.cart.get(slot - 1)
-	return itemGauge(self.state, bound?.itemUuid ?? '', bound?.color)
+/**
+ * The raw slot a cart feedback names, resolved the same way the cart actions
+ * resolve theirs, so a pad lights for the cart it fires. Null when its page
+ * isn't in this show, which draws as an empty slot.
+ */
+function cartRaw(self: ModuleInstance, options: CartOptions): number | null {
+	return self.state.cartRawSlot(options.page ?? '', options.slot)
 }
 
 export function UpdateFeedbacks(self: ModuleInstance): void {
@@ -139,8 +134,11 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 				bgcolor: combineRgb(0, 204, 0),
 				color: combineRgb(0, 0, 0),
 			},
-			options: [cartSlotOption],
-			callback: (feedback) => self.state.isCartSlotActive(feedback.options.slot - 1),
+			options: [cartPageOption(self), cartSlotOption],
+			callback: (feedback) => {
+				const raw = cartRaw(self, feedback.options)
+				return raw !== null && self.state.isCartSlotActive(raw)
+			},
 		},
 		limiter_enabled: {
 			name: 'Limiter enabled',
@@ -300,35 +298,38 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 		},
 
 		// ---- Cart slot gauge values ---------------------------------------
-		// The cart_<n>_* variables cover the 16 pads of the cart wall; these
-		// reach any slot LivePlay accepts, through a button local variable.
+		// The cart_<n>_* variables cover the 16 pads of the original page; these
+		// reach any cart on any page, through a button local variable.
 		cart_progress: {
 			name: 'Cart slot progress (value, for gauges)',
-			description: `How far through the slot's cue is, 0 (start) to ${PROGRESS_MAX} (end). 0 while it is not on air.`,
+			description: `How far through the slot's cue is, 0 (start) to ${PROGRESS_MAX} (end). 0 while it is not on air; a cart bound to a playlist tab is full while the tab plays.`,
 			type: 'value',
-			options: [cartSlotOption],
-			callback: (feedback) => cartGauge(self, feedback.options.slot).progress,
+			options: [cartPageOption(self), cartSlotOption],
+			callback: (feedback) => cartGauge(self.state, cartRaw(self, feedback.options)).progress,
 		},
 		cart_color_rgb: {
 			name: 'Cart slot color (value, for gauges)',
 			description: 'The color of the cue loaded into the slot, as a packed RGB number. Neutral when the slot is empty.',
 			type: 'value',
-			options: [cartSlotOption],
-			callback: (feedback) => cartGauge(self, feedback.options.slot).fill,
+			options: [cartPageOption(self), cartSlotOption],
+			callback: (feedback) => cartGauge(self.state, cartRaw(self, feedback.options)).fill,
 		},
 		cart_text_rgb: {
 			name: 'Cart slot text color (value, for gauges)',
 			description: 'Black or white as a packed RGB number, whichever reads over the slot’s gauge.',
 			type: 'value',
-			options: [cartSlotOption],
-			callback: (feedback) => cartGauge(self, feedback.options.slot).text,
+			options: [cartPageOption(self), cartSlotOption],
+			callback: (feedback) => cartGauge(self.state, cartRaw(self, feedback.options)).text,
 		},
 		cart_name: {
 			name: 'Cart slot name (value)',
 			description: 'The name of the cue loaded into the slot, or the slot number when it is empty.',
 			type: 'value',
-			options: [cartSlotOption],
-			callback: (feedback) => self.state.cart.get(feedback.options.slot - 1)?.name || String(feedback.options.slot),
+			options: [cartPageOption(self), cartSlotOption],
+			callback: (feedback) => {
+				const raw = cartRaw(self, feedback.options)
+				return (raw !== null && self.state.cart.get(raw)?.name) || String(feedback.options.slot)
+			},
 		},
 	})
 }

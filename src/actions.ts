@@ -1,6 +1,6 @@
 import type { DropdownChoice } from '@companion-module/base'
 import type ModuleInstance from './main.js'
-import { parseIndexPath } from './liveplay.js'
+import { parseIndexPath, TABS_SERVER_VERSION } from './liveplay.js'
 import type { BusState } from './state.js'
 
 export type ActionsSchema = {
@@ -14,7 +14,10 @@ export type ActionsSchema = {
 	seek_item: { options: { uuid: string; seconds: number } }
 	stop_all: { options: { fade: string } }
 	panic: { options: Record<string, never> }
-	cart_play: { options: { slot: number } }
+	stop_current: { options: { fade: string } }
+	// `page`, `scope` and `tabId` are new in 1.2.0; buttons saved before then don't carry them
+	cart_play: { options: { page?: string; slot: number } }
+	cart_stop: { options: { page?: string; slot: number } }
 	master_gain_set: { options: { db: number } }
 	master_gain_step: { options: { delta: number } }
 	limiter: { options: { mode: 'toggle' | 'on' | 'off' } }
@@ -24,7 +27,7 @@ export type ActionsSchema = {
 	load_project: { options: { path: string } }
 	close_project: { options: Record<string, never> }
 	pause_toggle: { options: Record<string, never> }
-	select_step: { options: { delta: number } }
+	select_step: { options: { delta: number; scope?: '' | 'show'; tabId?: string } }
 	select_item: { options: { uuid: string } }
 	select_index: { options: { index: string } }
 	arm_selected: { options: Record<string, never> }
@@ -90,6 +93,113 @@ export function busOption(self: ModuleInstance): {
 		tooltip: 'A mixer bus in the open project. You can also type a bus id.',
 		default: '@master',
 		allowCustom: true,
+		choices,
+	}
+}
+
+/**
+ * The cart page picker shared by the cart actions and feedbacks. Keyed by page
+ * id, never by position: the position moves when the operator reorders pages,
+ * the id doesn't. The default, '', is the show's original numbering (cart n is
+ * raw slot n - 1), which is what every 1.1.x button meant. Re-published when
+ * the pages change. Custom values are page ids.
+ */
+export function cartPageOption(self: ModuleInstance): {
+	id: 'page'
+	type: 'dropdown'
+	label: string
+	tooltip: string
+	default: string
+	allowCustom: true
+	allowInvalidValues: true
+	choices: DropdownChoice<string>[]
+} {
+	const choices: DropdownChoice<string>[] = [{ id: '', label: 'Original page (raw numbering)' }]
+	// A 2.5 server has no pages, so the option is ignored there
+	if (self.state.v26) {
+		for (const page of self.state.cartPages.values()) {
+			choices.push({ id: page.id, label: `${self.state.cartPageName(page)} (carts 1-${page.size})` })
+		}
+	}
+	return {
+		id: 'page',
+		type: 'dropdown',
+		label: 'Cart page',
+		tooltip:
+			'LivePlay 2.6 or later. "Original page" numbers carts as LivePlay 2.5 did: cart n is position n on the show’s original page. Picking a page follows that page wherever the operator moves it. You can also type a page id.',
+		default: '',
+		allowCustom: true,
+		// Presets pass the page as an expression; one this show doesn't have is let through to be reported
+		allowInvalidValues: true,
+		choices,
+	}
+}
+
+/** The "which cart" number shared by the cart actions and feedbacks. */
+export const cartSlotOption = {
+	id: 'slot' as const,
+	type: 'number' as const,
+	label: 'Cart (1-64)',
+	tooltip: 'Position on the cart page, 1-based, as shown in the LivePlay UI.',
+	default: 1,
+	min: 1,
+	max: 64,
+	// An expression that computes 2.5 names no cart
+	asInteger: true,
+}
+
+/** The raw slot a cart action names, logging when its page isn't in this show. */
+function cartRawSlotFor(self: ModuleInstance, page: string | undefined, slot: number): number | null {
+	const raw = self.state.cartRawSlot(page ?? '', slot)
+	if (raw === null) self.log('warn', `No cart page "${String(page)}" in this show`)
+	return raw
+}
+
+/**
+ * True on LivePlay 2.6 or later. Otherwise logs that the action needs it, so a
+ * button used against an older server says why it does nothing.
+ */
+function requireV26(self: ModuleInstance, action: string): boolean {
+	if (self.state.v26) return true
+	if (!self.state.serverVersion) {
+		self.log('warn', `Cannot ${action}: not connected to LivePlay`)
+	} else {
+		self.log(
+			'warn',
+			`"${action}" needs LivePlay ${TABS_SERVER_VERSION} or later; this server is ${self.state.serverVersion}`,
+		)
+	}
+	return false
+}
+
+/**
+ * The tab Select ▲/▼ keeps to, from the show's playlist tabs. Blank leaves
+ * it to LivePlay: the selected cue's tab, else the furthest-down playing
+ * cue's, else the first tab.
+ */
+function tabOption(self: ModuleInstance): {
+	id: 'tabId'
+	type: 'dropdown'
+	label: string
+	tooltip: string
+	default: string
+	allowCustom: true
+	isVisibleExpression: string
+	choices: DropdownChoice<string>[]
+} {
+	const choices: DropdownChoice<string>[] = [{ id: '', label: 'The selected cue’s tab' }]
+	if (self.state.v26) {
+		for (const [id, name] of self.state.playlistTabs) choices.push({ id, label: name || id })
+	}
+	return {
+		id: 'tabId',
+		type: 'dropdown',
+		label: 'Tab (LivePlay 2.6+)',
+		tooltip:
+			'Which tab to keep to. Blank: the selected cue’s tab, else the tab of the playing cue, else the first tab. You can also type a tab id.',
+		default: '',
+		allowCustom: true,
+		isVisibleExpression: `$(options:scope) != 'show'`,
 		choices,
 	}
 }
@@ -259,26 +369,67 @@ export function UpdateActions(self: ModuleInstance): void {
 		},
 		panic: {
 			name: 'Panic (stop all, instant)',
+			description:
+				'Stops every cue at once. On LivePlay 2.6 or later it also stops every scheduled event, as LivePlay’s own panic does; on 2.5 it is an instant Stop All.',
 			options: [],
 			callback: async (_event, context) => {
-				await self.apiPost('/api/transport/stop_all', { fade_ms: 0 }, context.signal)
+				if (self.state.v26) {
+					await self.apiRequest('POST', '/api/transport/panic', undefined, context.signal)
+				} else {
+					await self.apiPost('/api/transport/stop_all', { fade_ms: 0 }, context.signal)
+				}
+			},
+		},
+		stop_current: {
+			name: 'Stop current cue',
+			description:
+				'Stops the cue fired most recently that is still sounding, as LivePlay’s Stop Current Cue does. Pressed again while that cue fades out, it stops the cue fired before it. LivePlay 2.6 or later.',
+			options: [
+				{
+					id: 'fade',
+					type: 'textinput',
+					label: 'Fade (ms, blank = the cue’s Stop fade)',
+					tooltip: 'Leave blank to use the fade set on the cue in LivePlay. 0 = cut.',
+					default: '',
+					useVariables: true,
+				},
+			],
+			callback: async (event, context) => {
+				if (!requireV26(self, 'Stop current cue')) return
+				const fadeMs = parseFade(event.options.fade)
+				if (fadeMs === undefined) {
+					self.log('error', `Invalid stop fade: "${event.options.fade}"`)
+					return
+				}
+				// 404 "nothing is playing" is an answer, not a fault
+				await self.apiPost('/api/transport/stop_current', fadeMs === null ? {} : { fade_ms: fadeMs }, context.signal, {
+					notFoundIsInfo: true,
+				})
 			},
 		},
 		cart_play: {
 			name: 'Trigger cart slot',
-			options: [
-				{
-					id: 'slot',
-					type: 'number',
-					label: 'Slot (1-64)',
-					tooltip: 'Cart slot as shown in the LivePlay UI (1-based).',
-					default: 1,
-					min: 1,
-					max: 64,
-				},
-			],
+			description:
+				'Fires a cart. With "Original page", cart n is position n on the show’s original cart page, as in LivePlay 2.5. A position beyond the page’s size does nothing.',
+			options: [cartPageOption(self), cartSlotOption],
 			callback: async (event, context) => {
-				await self.apiPost(`/api/transport/cart/${event.options.slot - 1}/play`, {}, context.signal)
+				const raw = cartRawSlotFor(self, event.options.page, event.options.slot)
+				if (raw === null) return
+				// Always the raw slot, which survives the operator reordering pages.
+				// A slot no page shows answers 404 "cart slot is empty".
+				await self.apiPost(`/api/transport/cart/${raw}/play`, {}, context.signal, { notFoundIsInfo: true })
+			},
+		},
+		cart_stop: {
+			name: 'Stop cart slot',
+			description:
+				'Stops what a cart is playing. For a cart bound to a playlist tab, that is the whole run it started. LivePlay 2.6 or later.',
+			options: [cartPageOption(self), cartSlotOption],
+			callback: async (event, context) => {
+				if (!requireV26(self, 'Stop cart slot')) return
+				const raw = cartRawSlotFor(self, event.options.page, event.options.slot)
+				if (raw === null) return
+				await self.apiPost(`/api/transport/cart/${raw}/stop`, {}, context.signal, { notFoundIsInfo: true })
 			},
 		},
 		master_gain_set: {
@@ -393,7 +544,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		select_step: {
 			name: 'Select next / previous item',
 			description:
-				'Moves the playlist selection in LivePlay itself. Walks the flattened playlist (groups, then their children) and stops at the ends rather than wrapping.',
+				'Moves the playlist selection in LivePlay itself, through groups and then their children, and stops at the end rather than wrapping. On LivePlay 2.6 or later, in a show with playlist tabs, it keeps to one tab and stops at its edge unless Scope is "Whole show".',
 			options: [
 				{
 					id: 'delta',
@@ -406,9 +557,32 @@ export function UpdateActions(self: ModuleInstance): void {
 						{ id: -1, label: 'Previous (up)' },
 					],
 				},
+				{
+					id: 'scope',
+					type: 'dropdown',
+					label: 'Scope (LivePlay 2.6+)',
+					tooltip:
+						'For a show with playlist tabs. LivePlay doesn’t switch the operator’s tab to follow a step onto another tab.',
+					default: '',
+					disableAutoExpression: true,
+					choices: [
+						{ id: '', label: 'Selection’s tab' },
+						{ id: 'show', label: 'Whole show' },
+					],
+				},
+				tabOption(self),
 			],
 			callback: async (event, context) => {
-				await self.apiPost('/api/selection', { delta: event.options.delta }, context.signal)
+				const body: Record<string, unknown> = { delta: event.options.delta }
+				// A 2.5 server walks the whole show and knows no tabs. LivePlay
+				// owns the tab rule; the module only says which scope it wants.
+				if (self.state.v26) {
+					const tabId = (event.options.tabId ?? '').trim()
+					if (event.options.scope === 'show') body.scope = 'show'
+					else if (tabId) body.tabId = tabId
+				}
+				// 404 "playlist is empty": the tab has nothing on it to select
+				await self.apiPost('/api/selection', body, context.signal, { notFoundIsInfo: true })
 			},
 		},
 		select_item: {

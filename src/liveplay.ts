@@ -8,6 +8,13 @@
 export const MIN_SERVER_VERSION = '2.5.0'
 
 /**
+ * First LivePlay with cart pages, playlist tabs, Stop Current and the panic
+ * route. The version is the only signal: with login on, an unknown route
+ * answers 401 before routing, so a 404 probe can't tell the two apart.
+ */
+export const TABS_SERVER_VERSION = '2.6.0'
+
+/**
  * True when `version` (e.g. "2.5.0", "2.5.1-beta") is at least `minimum`.
  * Only the numeric major.minor.patch triple is compared; a pre-release
  * suffix counts as that release, so a 2.5.0 build candidate is accepted.
@@ -109,6 +116,31 @@ export interface SummaryBus {
 	monoCheck?: boolean
 }
 
+/**
+ * An entry of the summary's `cart[]`. `slot` is the raw slot (a page's
+ * `slotBase` plus the position on it); the page fields are LivePlay 2.6+.
+ * Slots that no page shows are left out.
+ */
+export interface SummaryCartEntry {
+	slot: number
+	itemUuid: string
+	name?: string
+	color?: string
+	/** True while the cue (or, for a tab cart, any cue of the tab) is on air. */
+	playing: boolean
+	/** Page index in tab order: it moves when pages are reordered, so never store it. */
+	page?: number
+	/** 0-based position on the page. */
+	cart?: number
+	address?: string
+	pageId?: string
+	pageName?: string
+	/** The item type, or "tab" for a cart bound to a whole playlist tab (`itemUuid` "tab:<id>"). */
+	type?: string
+	/** For a tab cart, the tab it starts. */
+	tabId?: string
+}
+
 /** `GET /api/state/summary` response. */
 export interface StateSummary {
 	server?: { version?: string; meterBroadcastHz?: number }
@@ -120,7 +152,7 @@ export interface StateSummary {
 	/** Shared operator UI state. */
 	ui?: { showMode?: boolean; locale?: string }
 	master?: { gainDb?: number; limiterEnabled?: boolean }
-	cart?: { slot: number; itemUuid: string; name?: string; color?: string; playing: boolean }[]
+	cart?: SummaryCartEntry[]
 	buses?: SummaryBus[]
 	preview?: { active?: boolean; itemUuid?: string }
 }
@@ -202,6 +234,12 @@ export interface CatalogItem {
 	type: string
 	/** Index path; cart-only items use paths containing -1. */
 	index?: number[]
+	/**
+	 * The playlist tab of the item's top-level ancestor, as the document
+	 * writes it ('' when it names none, which LivePlay reads as the first
+	 * tab). Undefined for cart-only items, which are on no tab.
+	 */
+	tabId?: string
 }
 
 /** A node of the full project document (`GET /api/project`). Groups may nest children. */
@@ -211,21 +249,45 @@ export interface ProjectDocItemNode {
 	color?: string
 	index?: number[]
 	type?: string
+	/** LivePlay 2.6+: the playlist tab of a top-level item. Children are on their root's tab. */
+	tabId?: string
 	children?: ProjectDocItemNode[]
 	items?: ProjectDocItemNode[]
+}
+
+/** A playlist tab (LivePlay 2.6+), in the document's `playlistTabs`, in tab order. */
+export interface PlaylistTabDef {
+	id: string
+	name?: string
+	color?: string
+}
+
+/** A cart page (LivePlay 2.6+), in the document's `cartPages`, in tab order. */
+export interface CartPageDef {
+	id: string
+	name?: string
+	/** Carts shown on the page; 16 when absent. */
+	size?: number
+	/** First raw slot the page owns; fixed for the page's life, whatever the page order. */
+	slotBase?: number
+	color?: string
 }
 
 export interface ProjectDoc {
 	name?: string
 	items?: ProjectDocItemNode[]
 	cartOnlyItems?: ProjectDocItemNode[]
+	playlistTabs?: PlaylistTabDef[]
+	cartPages?: CartPageDef[]
 }
 
 /** Flatten the project document into a catalog of items (depth-first, document order). */
 export function collectProjectItems(doc: ProjectDoc): CatalogItem[] {
 	const out: CatalogItem[] = []
-	const walk = (nodes: ProjectDocItemNode[] | undefined): void => {
+	// `tabId` is the root's tab for playlist items and undefined for cart-only ones
+	const walk = (nodes: ProjectDocItemNode[] | undefined, tabId: string | undefined, top: boolean): void => {
 		for (const n of nodes ?? []) {
+			const tab = top ? (n.tabId ?? '') : tabId
 			if (n.uuid)
 				out.push({
 					uuid: n.uuid,
@@ -233,13 +295,14 @@ export function collectProjectItems(doc: ProjectDoc): CatalogItem[] {
 					color: n.color ?? '',
 					type: n.type ?? '',
 					index: n.index,
+					tabId: tab,
 				})
-			walk(n.children)
-			walk(n.items)
+			walk(n.children, tab, false)
+			walk(n.items, tab, false)
 		}
 	}
-	walk(doc.items)
-	walk(doc.cartOnlyItems)
+	walk(doc.items, '', true)
+	walk(doc.cartOnlyItems, undefined, false)
 	return out
 }
 

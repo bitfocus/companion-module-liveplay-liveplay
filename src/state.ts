@@ -1,4 +1,14 @@
-import { Transport, transportFromString, type CatalogItem, type StateSummary, type SummaryBus } from './liveplay.js'
+import {
+	TABS_SERVER_VERSION,
+	Transport,
+	transportFromString,
+	versionAtLeast,
+	type CartPageDef,
+	type CatalogItem,
+	type PlaylistTabDef,
+	type StateSummary,
+	type SummaryBus,
+} from './liveplay.js'
 
 /** Full-scale value of the progress variables that drive the gauge elements. */
 export const PROGRESS_MAX = 255
@@ -38,6 +48,38 @@ export interface PlayingItem {
 	triggerSeq: number
 }
 
+/** A cart bound to a raw slot, as the summary reports it. */
+export interface CartBinding {
+	itemUuid: string
+	name: string
+	color: string
+	/** The item type, or 'tab' for a cart bound to a whole playlist tab. */
+	type: string
+	/** For a tab cart, the tab it starts; '' otherwise. */
+	tabId: string
+	/** The summary's own "on air" flag, as of the last summary. */
+	playing: boolean
+}
+
+/** A cart page (LivePlay 2.6+), in tab order. */
+export interface CartPage {
+	id: string
+	name: string
+	/** Carts shown on the page. */
+	size: number
+	/** First raw slot the page owns; reordering pages never changes it. */
+	slotBase: number
+}
+
+/** Carts on a page LivePlay creates by default. */
+export const DEFAULT_CART_PAGE_SIZE = 16
+
+/**
+ * The page a show without `cartPages` has (and every 2.5 show): the original
+ * cart wall, raw slots 0-15.
+ */
+const IMPLICIT_CART_PAGE: CartPage = { id: 'default', name: '', size: DEFAULT_CART_PAGE_SIZE, slotBase: 0 }
+
 /** An item referenced by the Up Next / selection blocks of the summary. */
 export interface ItemRef {
 	itemUuid: string
@@ -53,6 +95,11 @@ export interface ItemRef {
  */
 export class LivePlayState {
 	serverVersion = ''
+	/**
+	 * LivePlay 2.6 or later: cart pages, playlist tabs, Stop Current, the panic
+	 * route and the selection scope. Everything new is gated on this.
+	 */
+	v26 = false
 	projectName = ''
 	hasOpenProject = false
 	itemCount = 0
@@ -77,8 +124,13 @@ export class LivePlayState {
 	/** True while the limiter is actively reducing gain (from meter data). */
 	limiterEngaged = false
 
-	/** Bound cart slots (0-based), slot -> item. */
-	cart = new Map<number, { itemUuid: string; name: string; color: string }>()
+	/** Bound cart slots, raw slot (0-based) -> binding. Slots no page shows are absent. */
+	cart = new Map<number, CartBinding>()
+
+	/** Cart pages by id, in tab order. A show without pages has the implicit one. */
+	cartPages = new Map<string, CartPage>([[IMPLICIT_CART_PAGE.id, IMPLICIT_CART_PAGE]])
+	/** Playlist tabs, id -> name, in tab order. Empty in a show without tabs. */
+	playlistTabs = new Map<string, string>()
 
 	previewActive = false
 	previewItemUuid = ''
@@ -100,6 +152,8 @@ export class LivePlayState {
 
 	/** All project items (from the full project document), keyed by uuid, document order. */
 	catalog = new Map<string, CatalogItem>()
+	/** Index path ("1,11") -> uuid, so index-addressed gauges don't scan the catalog every tick. */
+	private uuidByIndex = new Map<string, string>()
 
 	/**
 	 * Local high-water mark for trigger ordering. Cues that start between
@@ -121,6 +175,7 @@ export class LivePlayState {
 	/** Returns true when the set of buses changed (see applyBuses). */
 	applySummary(s: StateSummary): boolean {
 		this.serverVersion = s.server?.version ?? this.serverVersion
+		this.v26 = versionAtLeast(this.serverVersion, TABS_SERVER_VERSION)
 		this.projectName = s.project?.name ?? ''
 		this.hasOpenProject = s.project?.hasOpenProject ?? false
 		this.itemCount = s.project?.itemCount ?? 0
@@ -177,6 +232,9 @@ export class LivePlayState {
 				itemUuid: c.itemUuid,
 				name: c.name ?? this.itemName(c.itemUuid),
 				color: c.color ?? this.itemColor(c.itemUuid),
+				type: c.type ?? '',
+				tabId: c.tabId ?? '',
+				playing: c.playing,
 			})
 		}
 
@@ -214,6 +272,59 @@ export class LivePlayState {
 		}
 		this.buses = new Map([...next.values()].sort((a, b) => a.order - b.order).map((b) => [b.id, b]))
 		return this.busSignature() !== before
+	}
+
+	/**
+	 * Replace the cart pages and playlist tabs, from the project document or a
+	 * `tabs_changed` patch. A list that is absent keeps what we hold. Returns
+	 * true when anything the page / tab dropdowns and presets are built from
+	 * changed.
+	 */
+	applyTabs(tabs: PlaylistTabDef[] | undefined, pages: CartPageDef[] | undefined): boolean {
+		const before = this.tabsSignature()
+		if (tabs) {
+			this.playlistTabs = new Map(tabs.filter((t) => t.id).map((t) => [t.id, t.name ?? '']))
+		}
+		if (pages) {
+			const next = new Map<string, CartPage>()
+			for (const p of pages) {
+				if (!p.id) continue
+				next.set(p.id, {
+					id: p.id,
+					name: p.name ?? '',
+					size: p.size ?? DEFAULT_CART_PAGE_SIZE,
+					slotBase: p.slotBase ?? 0,
+				})
+			}
+			this.cartPages = next.size > 0 ? next : new Map([[IMPLICIT_CART_PAGE.id, IMPLICIT_CART_PAGE]])
+		}
+		return this.tabsSignature() !== before
+	}
+
+	private tabsSignature(): string {
+		const pages = [...this.cartPages.values()].map((p) => `${p.id}\u0000${p.name}\u0000${p.size}\u0000${p.slotBase}`)
+		const tabs = [...this.playlistTabs].map(([id, name]) => `${id}\u0000${name}`)
+		return `${pages.join('\u0001')}\u0002${tabs.join('\u0001')}`
+	}
+
+	/**
+	 * The raw slot a cart option names. `pageId` '' is the original numbering:
+	 * cart n is raw slot n - 1, as in 1.1.x and on every 2.5 server (which has
+	 * no pages, so the option is ignored there). A page is found by id, never by
+	 * position, because the position moves when the operator reorders pages.
+	 * Null when the page isn't in this show.
+	 */
+	cartRawSlot(pageId: string, cart: number): number | null {
+		const id = pageId.trim()
+		if (id === '' || !this.v26) return cart - 1
+		const page = this.cartPages.get(id)
+		return page ? page.slotBase + cart - 1 : null
+	}
+
+	/** Display name of a cart page, falling back to its place in the strip. */
+	cartPageName(page: CartPage): string {
+		if (page.name) return page.name
+		return `Page ${[...this.cartPages.keys()].indexOf(page.id) + 1}`
 	}
 
 	private busSignature(): string {
@@ -272,7 +383,19 @@ export class LivePlayState {
 		}
 		if (changed) {
 			this.catalog.clear()
-			for (const item of items) this.catalog.set(item.uuid, item)
+			this.uuidByIndex.clear()
+			for (const item of items) {
+				this.catalog.set(item.uuid, item)
+				// Document order: the first item at a path wins, as the scan it replaces did
+				const key = item.index?.join(',')
+				if (key && !this.uuidByIndex.has(key)) this.uuidByIndex.set(key, item.uuid)
+			}
+		} else {
+			// Same items, names and places; a move to another tab changes only the tab
+			for (const item of items) {
+				const known = this.catalog.get(item.uuid)
+				if (known) known.tabId = item.tabId
+			}
 		}
 		return changed
 	}
@@ -307,11 +430,7 @@ export class LivePlayState {
 
 	/** uuid of the catalog item at an index path, or '' when there is none. */
 	uuidAtIndex(index: number[]): string {
-		const wanted = index.join(',')
-		for (const item of this.catalog.values()) {
-			if ((item.index ?? []).join(',') === wanted) return item.uuid
-		}
-		return ''
+		return this.uuidByIndex.get(index.join(',')) ?? ''
 	}
 
 	/** Build an item reference from the catalog, for uuids pushed to us bare. */
@@ -393,9 +512,54 @@ export class LivePlayState {
 		return Math.max(0, item.durationSec - item.elapsedSec)
 	}
 
-	/** Is the item bound to the given 0-based cart slot currently audible? */
+	/**
+	 * The playlist tab an item plays on, as LivePlay reckons it: its root's
+	 * tab, or the first tab when that names none (or one that is gone). '' for
+	 * a cart-only item or a show without tabs; null when the item isn't in the
+	 * catalog yet.
+	 */
+	tabOf(uuid: string): string | null {
+		const item = this.catalog.get(uuid)
+		if (!item) return null
+		if (item.tabId === undefined || this.playlistTabs.size === 0) return ''
+		if (this.playlistTabs.has(item.tabId)) return item.tabId
+		return this.playlistTabs.keys().next().value ?? ''
+	}
+
+	/**
+	 * Is anything on a tab sounding? Worked out from the live transport map, so
+	 * a tab cart lights and goes dark with its cues rather than with the next
+	 * summary. A cue that isn't in the catalog yet (it started before the
+	 * document was re-read) can't be placed, so then the summary's own flag
+	 * stands in for it.
+	 */
+	isTabAudible(tabId: string, summaryPlaying: boolean): boolean {
+		let unplaced = false
+		for (const p of this.playing.values()) {
+			if (p.transport === Transport.Paused) continue
+			const tab = this.tabOf(p.itemUuid)
+			if (tab === null) unplaced = true
+			else if (tab === tabId) return true
+		}
+		return unplaced && summaryPlaying
+	}
+
+	/** Is the cart at a raw slot audible? A tab cart is, while any cue of its tab is. */
 	isCartSlotActive(slot: number): boolean {
 		const bound = this.cart.get(slot)
-		return bound ? this.isAudible(bound.itemUuid) : false
+		if (!bound) return false
+		if (bound.type === 'tab') return this.isTabAudible(bound.tabId, bound.playing)
+		return this.isAudible(bound.itemUuid)
+	}
+
+	/**
+	 * Progress of the cart at a raw slot, 0..PROGRESS_MAX. A tab cart has no
+	 * single duration, so it shows a full bar while its tab plays.
+	 */
+	cartProgress(slot: number): number {
+		const bound = this.cart.get(slot)
+		if (!bound) return 0
+		if (bound.type === 'tab') return this.isCartSlotActive(slot) ? PROGRESS_MAX : 0
+		return this.progressOf(bound.itemUuid)
 	}
 }

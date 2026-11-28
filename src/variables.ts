@@ -4,7 +4,11 @@ import { strings } from './locale.js'
 import { blend, contrastText, gaugeFill, gaugeText, warnColor } from './colors.js'
 import { PROGRESS_MAX, type LivePlayState } from './state.js'
 
-/** Cart slots surfaced as variables — matches the 16 slots of LivePlay's cart wall. */
+/**
+ * Cart slots surfaced as variables: the 16 carts of LivePlay's original cart
+ * page (raw slots 0-15). Carts on other pages are reached through the cart
+ * value feedbacks and their `page` option.
+ */
 export const CART_SLOTS = 16
 
 /** What a progress gauge needs to draw one item: how far through it is, its fill, and legible text. */
@@ -30,6 +34,19 @@ export function itemGauge(state: LivePlayState, itemUuid: string, color?: string
 		fill,
 		text: gaugeText(fill, loaded && state.isAudible(itemUuid)),
 	}
+}
+
+/**
+ * Gauge inputs for the cart at a raw slot (an empty slot draws as no item).
+ * A cart bound to a whole playlist tab has no single cue, so it lights while
+ * any cue of its tab sounds and shows a full bar meanwhile.
+ */
+export function cartGauge(state: LivePlayState, rawSlot: number | null): ItemGauge {
+	const bound = rawSlot === null ? undefined : state.cart.get(rawSlot)
+	if (rawSlot === null || !bound) return itemGauge(state, '')
+	if (bound.type !== 'tab') return itemGauge(state, bound.itemUuid, bound.color)
+	const fill = gaugeFill(bound.color, true)
+	return { progress: state.cartProgress(rawSlot), fill, text: gaugeText(fill, state.isCartSlotActive(rawSlot)) }
 }
 
 /** Variable-id-safe form of a bus id (ids are server-generated, e.g. "music"). */
@@ -107,7 +124,8 @@ function transportLabel(t: Transport | undefined, locale: string): string {
 		case Transport.FadingOut:
 			return 'Fading out'
 		case Transport.Paused:
-			return s.pause
+			// A state, like the fading ones; LivePlay's "Pause" is the command
+			return 'Paused'
 		default:
 			return ''
 	}
@@ -215,7 +233,7 @@ export function CollectVariableValues(self: ModuleInstance): Partial<VariablesSc
 		// Progress and the numeric colors feed a Companion gauge element: the
 		// fill grows across the pad as the cue plays, over a dimmed track of
 		// the same color.
-		const gauge = itemGauge(state, bound?.itemUuid ?? '', bound?.color)
+		const gauge = cartGauge(state, slot - 1)
 		cartValues[`cart_${slot}_progress`] = gauge.progress
 		cartValues[`cart_${slot}_color_rgb`] = gauge.fill
 		cartValues[`cart_${slot}_text_rgb`] = gauge.text

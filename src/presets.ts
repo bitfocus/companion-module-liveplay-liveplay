@@ -1,14 +1,42 @@
 import type { ModuleSchema } from './main.js'
 import type ModuleInstance from './main.js'
-import { combineRgb, type CompanionPresetDefinitions, type CompanionPresetSection } from '@companion-module/base'
+import {
+	combineRgb,
+	type CompanionPresetDefinitions,
+	type CompanionPresetGroup,
+	type CompanionPresetLocalVariable,
+	type CompanionPresetSection,
+} from '@companion-module/base'
 import { NEUTRAL_BG, WHITE } from './colors.js'
 import { strings } from './locale.js'
 import { busVariableKey, CART_SLOTS } from './variables.js'
 import { CuePresets } from './presets-cues.js'
-import { gaugePreset, moduleGaugeSources, moduleVar } from './presets-gauge.js'
+import { CUE_LOCAL_SOURCES, expr, gaugePreset, localVar, moduleGaugeSources, moduleVar } from './presets-gauge.js'
 
-/** Cart slots offered as ready-made presets — the full LivePlay cart wall. */
+/** Cart slots offered as ready-made presets: the original cart page of 16. */
 const CART_PRESETS = CART_SLOTS
+
+/**
+ * Local variables that point a pad at one cart of a page through the cart
+ * value feedbacks. The cart's position is the `cart` local variable, which a
+ * template group fills in, so a page of 64 carts is one preset and a list of
+ * numbers rather than 64 presets.
+ */
+function cartPadLocals(pageId: string): CompanionPresetLocalVariable<ModuleSchema['feedbacks']>[] {
+	const options = { page: pageId, slot: expr(localVar('cart')) }
+	return [
+		{
+			variableName: 'cart',
+			variableType: 'simple',
+			headline: 'Cart position on the page, 1-based',
+			startupValue: 1,
+		},
+		{ variableName: 'progress', variableType: 'feedback', feedbackId: 'cart_progress', options },
+		{ variableName: 'fill', variableType: 'feedback', feedbackId: 'cart_color_rgb', options },
+		{ variableName: 'text', variableType: 'feedback', feedbackId: 'cart_text_rgb', options },
+		{ variableName: 'name', variableType: 'feedback', feedbackId: 'cart_name', options },
+	]
+}
 
 export function UpdatePresets(self: ModuleInstance): void {
 	// Button text is written in the language LivePlay is currently displaying,
@@ -75,6 +103,20 @@ export function UpdatePresets(self: ModuleInstance): void {
 			show_topbar: false,
 		},
 		steps: [{ down: [{ actionId: 'stop_all', options: { fade: '' } }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['stop_current'] = {
+		type: 'simple',
+		name: `${t.stopCurrent} (LivePlay 2.6+)`,
+		style: {
+			text: t.stopCurrent.toUpperCase(),
+			size: 'auto',
+			color: WHITE,
+			bgcolor: combineRgb(102, 0, 0),
+			show_topbar: false,
+		},
+		steps: [{ down: [{ actionId: 'stop_current', options: { fade: '' } }], up: [] }],
 		feedbacks: [],
 	}
 
@@ -219,6 +261,60 @@ export function UpdatePresets(self: ModuleInstance): void {
 			sources: moduleGaugeSources(`cart_${slot}`),
 			steps: [{ down: [{ actionId: 'cart_play', options: { slot } }], up: [] }],
 		})
+	}
+
+	// LivePlay 2.6 cart pages: a play group and a stop group per page, each a
+	// template over one pad, addressed by page id so the pads follow the page
+	// wherever the operator moves it. Re-published when pages change.
+	const cartPageGroups: CompanionPresetGroup<ModuleSchema>[] = []
+	if (self.state.v26) {
+		const usedKeys = new Set<string>()
+		for (const page of self.state.cartPages.values()) {
+			let key = busVariableKey(page.id)
+			while (usedKeys.has(key)) key += '_'
+			usedKeys.add(key)
+			const pageName = self.state.cartPageName(page)
+			const cart = expr(localVar('cart'))
+			const pads = Array.from({ length: page.size }, (_, i) => ({ name: `${t.slot} ${i + 1}`, value: i + 1 }))
+
+			presets[`cart_page_${key}_play`] = gaugePreset({
+				name: `${pageName}: ${t.slot}`,
+				keywords: ['cart', 'page', 'progress', 'gauge'],
+				label: localVar('name'),
+				sources: CUE_LOCAL_SOURCES,
+				localVariables: cartPadLocals(page.id),
+				steps: [{ down: [{ actionId: 'cart_play', options: { page: page.id, slot: cart } }], up: [] }],
+			})
+			presets[`cart_page_${key}_stop`] = gaugePreset({
+				name: `${pageName}: stop ${t.slot}`,
+				keywords: ['cart', 'page', 'stop', 'progress', 'gauge'],
+				label: `STOP\\n${localVar('name')}`,
+				sources: CUE_LOCAL_SOURCES,
+				localVariables: cartPadLocals(page.id),
+				steps: [{ down: [{ actionId: 'cart_stop', options: { page: page.id, slot: cart } }], up: [] }],
+			})
+			cartPageGroups.push(
+				{
+					id: `cart_page_${key}`,
+					name: `Cart page: ${pageName}`,
+					description: `Fire the ${page.size} carts of this page, each showing its cue’s name and color with a progress bar while it plays`,
+					type: 'template',
+					presetId: `cart_page_${key}_play`,
+					templateVariableName: 'cart',
+					templateValues: pads,
+				},
+				{
+					id: `cart_page_${key}_stop`,
+					name: `Cart page: ${pageName} (stop)`,
+					description:
+						'Stop what each cart of this page is playing; a cart bound to a playlist tab stops its whole run',
+					type: 'template',
+					presetId: `cart_page_${key}_stop`,
+					templateVariableName: 'cart',
+					templateValues: pads,
+				},
+			)
+		}
 	}
 
 	// ---- Mixer -------------------------------------------------------------
@@ -424,9 +520,10 @@ export function UpdatePresets(self: ModuleInstance): void {
 				{
 					id: 'transport_main',
 					name: 'Transport',
-					description: 'GO, pause/resume, stop all and the now-playing display',
+					description:
+						'GO, pause/resume, stop and the now-playing display. A second Stop All while one is still fading, from any LivePlay client, is a panic.',
 					type: 'simple',
-					presets: ['go', 'now_playing', 'now_playing_pause', 'pause_toggle', 'stop_all', 'panic'],
+					presets: ['go', 'now_playing', 'now_playing_pause', 'pause_toggle', 'stop_all', 'stop_current', 'panic'],
 				},
 				{
 					id: 'transport_next',
@@ -476,6 +573,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 					type: 'simple',
 					presets: cartPresetIds,
 				},
+				...cartPageGroups,
 			],
 		},
 		{

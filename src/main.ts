@@ -13,6 +13,8 @@ import {
 	Transport,
 	versionAtLeast,
 	type AuthStatus,
+	type CartPageDef,
+	type PlaylistTabDef,
 	type ProjectDoc,
 	type StateSummary,
 	type SummaryBus,
@@ -180,12 +182,15 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	/**
 	 * Perform a REST request against the LivePlay server. Returns the parsed
 	 * JSON body, or null on any failure (which is logged, not thrown).
+	 * `notFoundIsInfo` is for routes whose 404 is an answer rather than a fault
+	 * ("nothing is playing", "cart slot is empty"): it is logged at info.
 	 */
 	async apiRequest(
 		method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
 		path: string,
 		body?: unknown,
 		signal?: AbortSignal,
+		opts?: { notFoundIsInfo?: boolean },
 	): Promise<unknown | null> {
 		const timeout = AbortSignal.timeout(5000)
 		try {
@@ -205,6 +210,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					this.log('error', `${method} ${path} refused: the API token is missing or no longer valid`)
 				} else if (res.status === 403) {
 					this.log('warn', `${method} ${path} is not permitted for an API token: ${message}`)
+				} else if (res.status === 404 && opts?.notFoundIsInfo) {
+					this.log('info', `${method} ${path}: ${message}`)
 				} else {
 					this.log('warn', `${method} ${path} failed (${res.status}): ${message}`)
 				}
@@ -221,8 +228,13 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	/** POST a command. Pass the action's `context.signal` so aborting the button cancels the request. */
-	async apiPost(path: string, body?: unknown, signal?: AbortSignal): Promise<unknown | null> {
-		return this.apiRequest('POST', path, body ?? {}, signal)
+	async apiPost(
+		path: string,
+		body?: unknown,
+		signal?: AbortSignal,
+		opts?: { notFoundIsInfo?: boolean },
+	): Promise<unknown | null> {
+		return this.apiRequest('POST', path, body ?? {}, signal, opts)
 	}
 
 	/** Send a JSON command over the WebSocket. Returns false (and logs) when not connected. */
@@ -540,10 +552,17 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		}
 		if (this.catalogRetryTimer) clearTimeout(this.catalogRetryTimer)
 		this.catalogRetryTimer = null
-		if (this.state.applyCatalog(collectProjectItems(doc))) {
+		// No lists in the document (a 2.5 show, or no show) is one implicit page and no tabs
+		const tabsChanged = this.state.applyTabs(doc.playlistTabs ?? [], doc.cartPages ?? [])
+		const itemsChanged = this.state.applyCatalog(collectProjectItems(doc))
+		if (itemsChanged) {
 			// Item set changed: re-publish variable definitions and force a full value push
 			this.lastVarValues = {}
 			this.updateVariableDefinitions()
+		}
+		if (tabsChanged) {
+			this.onTabsChanged()
+		} else if (itemsChanged) {
 			// The Trigger Cue presets are generated from the catalog
 			this.updatePresets()
 		}
@@ -563,9 +582,26 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		}, CATALOG_RETRY_MS)
 	}
 
-	/** Apply a summary, re-publishing anything whose shape hangs off the bus list. */
+	/**
+	 * Apply a summary, re-publishing anything whose shape hangs off the bus
+	 * list or the server version. A reconnect can land on a different LivePlay,
+	 * and the cart page and tab choices exist only on 2.6.
+	 */
 	private applySummary(summary: StateSummary): void {
+		const wasV26 = this.state.v26
 		if (this.state.applySummary(summary)) this.onBusSetChanged()
+		else if (this.state.v26 !== wasV26) this.onTabsChanged()
+	}
+
+	/**
+	 * The cart page and playlist tab dropdowns and the per-page cart presets
+	 * are generated from the show's pages and tabs, so a change to either (or
+	 * to the server version) re-publishes them.
+	 */
+	private onTabsChanged(): void {
+		this.updateActions()
+		this.updateFeedbacks()
+		this.updatePresets()
 	}
 
 	/**
@@ -706,6 +742,22 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					this.pushVariables()
 				}
 				break
+			case 'tabs_changed':
+				// LivePlay 2.6: playlist tabs or cart pages were added, removed,
+				// renamed, resized or reordered. A page made smaller sends only
+				// this, so the summary refresh is what takes the carts it now
+				// hides off the surface. Tabs decide which cues a tab cart owns,
+				// so the document is re-read as well.
+				if (
+					this.state.applyTabs(
+						Array.isArray(msg.playlistTabs) ? (msg.playlistTabs as PlaylistTabDef[]) : undefined,
+						Array.isArray(msg.cartPages) ? (msg.cartPages as CartPageDef[]) : undefined,
+					)
+				)
+					this.onTabsChanged()
+				this.catalogDirty = true
+				this.scheduleSummaryRefresh()
+				break
 			case 'next_item_set':
 			case 'cart_slot_set':
 			case 'cart_slot_cleared':
@@ -830,8 +882,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		// Cue and cart gauges read progress through a value feedback rather
 		// than a variable, so it has to be re-checked while cues move. Only the
 		// progress value changes between transport edges; colors, text and
-		// names are re-checked on the edges themselves.
-		const onAir = this.state.playing.size > 0
+		// names are re-checked on the edges themselves. A paused cue's progress
+		// doesn't move, so with everything on air paused there is nothing to do.
+		const onAir = this.state.anythingAudible()
 		if (onAir || this.lastTickOnAir) this.checkFeedbacks('cue_progress', 'cart_progress')
 		this.lastTickOnAir = onAir
 	}

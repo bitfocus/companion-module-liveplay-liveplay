@@ -39,7 +39,8 @@ export function moduleGaugeSources(prefix: string): GaugeSources {
 	}
 }
 
-function expr(value: string): { isExpression: true; value: string } {
+/** An option or property set as a Companion expression, e.g. `$(local:cart)`. */
+export function expr(value: string): { isExpression: true; value: string } {
 	return { isExpression: true, value }
 }
 
